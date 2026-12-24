@@ -31,10 +31,17 @@ wdbxcInstallSelf() {
         printf 'wdbxc: unexpected symbolic link at the installation path.\n' >&2
         return 1
     fi
-    mkdir -p /etc/v2ray-agent || return 1
-    if [[ -f "${runningScript}" && "${runningScript}" -ef "${WDBXC_INSTALL_PATH}" ]]; then
-        return 0
+    if [[ -e "${WDBXC_INSTALL_PATH}" ]]; then
+        [[ "${runningScript}" -ef "${WDBXC_INSTALL_PATH}" ]] && return 0
+        if [[ ! -f "${WDBXC_INSTALL_PATH}" ]] ||
+            ! grep -qx '# WDBXC_SCRIPT_ID=wdbxc-vps-manager' "${WDBXC_INSTALL_PATH}" ||
+            ! bash -n "${WDBXC_INSTALL_PATH}"; then
+            printf 'wdbxc: existing install.sh is not a valid wdbxc script; left unchanged.\n' >&2
+            return 1
+        fi
+        exec /bin/bash "${WDBXC_INSTALL_PATH}" "$@" || return 1
     fi
+    mkdir -p /etc/v2ray-agent || return 1
     temporary=$(mktemp /etc/v2ray-agent/.wdbxc-install.XXXXXX) || return 1
     if [[ -f "${runningScript}" ]]; then
         cp -- "${runningScript}" "${temporary}" || { rm -f -- "${temporary}"; return 1; }
@@ -47,10 +54,11 @@ wdbxcInstallSelf() {
         rm -f -- "${temporary}"
         return 1
     fi
-    if [[ -f "${WDBXC_INSTALL_PATH}" ]]; then
-        cp -p -- "${WDBXC_INSTALL_PATH}" "${WDBXC_INSTALL_PATH}.previous" || { rm -f -- "${temporary}"; return 1; }
+    if ! chmod 700 "${temporary}" || ! ln -T -- "${temporary}" "${WDBXC_INSTALL_PATH}"; then
+        rm -f -- "${temporary}"
+        return 1
     fi
-    chmod 700 "${temporary}" && mv -f -- "${temporary}" "${WDBXC_INSTALL_PATH}" || return 1
+    rm -f -- "${temporary}"
     # Re-exec the saved file so cron and the interactive menu use identical code.
     exec /bin/bash "${WDBXC_INSTALL_PATH}" "$@"
 }
@@ -6941,11 +6949,11 @@ updateV2RayAgent() {
         echoContent red " ---> 更新下载或语法检查失败，当前脚本仍可使用"
         return 1
     fi
-    if ! cp -p -- "${WDBXC_INSTALL_PATH}" "${WDBXC_INSTALL_PATH}.previous"; then
+    if ! chmod 700 "${temporary}" || ! mv -fT -- "${temporary}" "${WDBXC_INSTALL_PATH}"; then
         rm -f -- "${temporary}"
+        echoContent red " ---> 无法替换管理脚本，更新失败"
         return 1
     fi
-    chmod 700 "${temporary}" && mv -f -- "${temporary}" "${WDBXC_INSTALL_PATH}" || return 1
     echoContent green " ---> wdbxc 更新完成，运行 sudo wdbxc 打开菜单"
 }
 
