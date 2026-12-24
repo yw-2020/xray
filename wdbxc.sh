@@ -2266,6 +2266,34 @@ installCronUpdateGeo() {
     fi
 }
 
+# 对配置中使用该证书的 TCP 入站核对实际握手，给文件监听器留出重载时间。
+singBoxVerifyTLS() {
+    local config=/etc/v2ray-agent/sing-box/conf/config.json ports port expected actual retry
+    ports=$(jq -r --arg cert "$1" '
+        .inbounds[]? | select(.tls.certificate_path == $cert and .tls.enabled == true)
+        | select(.type != "tuic" and .type != "hysteria" and .type != "hysteria2")
+        | select(.listen == "::" or .listen == "0.0.0.0" or .listen == "127.0.0.1" or .listen == null)
+        | .listen_port | numbers' "$config") || return 1
+    if [[ -z "$ports" ]]; then
+        echoContent yellow " ---> 无可用的本地 TCP 入站，未验证在线证书"
+        return 0
+    fi
+    expected=$(openssl x509 -in "$1" -noout -sha256 -fingerprint) || return 1
+    for port in $ports; do
+        for retry in 1 2 3; do
+            actual=$(timeout 5 openssl s_client -connect "127.0.0.1:$port" -servername "$2" </dev/null 2>/dev/null |
+                openssl x509 -noout -sha256 -fingerprint 2>/dev/null) || actual=
+            [[ -n "$actual" && "$actual" == "$expected" ]] && break
+            sleep 1
+        done
+        if [[ -z "$actual" || "$actual" != "$expected" ]]; then
+            echoContent red " ---> sing-box TCP ${port} 的在线证书未通过校验"
+            return 1
+        fi
+        echoContent green " ---> sing-box TCP ${port} 的在线证书与文件一致"
+    done
+}
+
 # 更新证书
 renewalTLS() {
     (
@@ -2283,6 +2311,7 @@ renewalTLS() {
             exit 1
         fi
         certificate="/etc/v2ray-agent/tls/${certDomain}.crt"
+        local singBoxConfig=/etc/v2ray-agent/sing-box/conf/config.json
         acmeDomain=${certDomain}
         acmeConfig="$HOME/.acme.sh/${acmeDomain}_ecc/${acmeDomain}.conf"
         if [[ ! -f "${acmeConfig}" ]]; then
@@ -2293,6 +2322,13 @@ renewalTLS() {
             expiry=$(openssl x509 -in "${certificate}" -noout -enddate) || exit 1
             echoContent skyBlue " ---> 证书到期时间：${expiry#notAfter=}"
             if openssl x509 -in "${certificate}" -noout -checkend 2592000 >/dev/null; then
+                if [[ -f "$singBoxConfig" ]]; then
+                    singBoxMergeConfig migrate || exit 1
+                    if (command -v systemctl >/dev/null && systemctl is-active --quiet sing-box) ||
+                        (command -v rc-service >/dev/null && rc-service sing-box status >/dev/null 2>&1); then
+                        singBoxVerifyTLS "$certificate" "$certDomain" || exit 1
+                    fi
+                fi
                 echoContent green " ---> 证书有效，距离到期超过 30 天"
                 exit 0
             fi
@@ -2358,8 +2394,15 @@ renewalTLS() {
         certificatePublicKey=$(openssl x509 -in "${certificate}" -noout -pubkey) || exit 1
         privatePublicKey=$(openssl pkey -in "${keyFile}" -pubout) || exit 1
         [[ "${certificatePublicKey}" == "${privatePublicKey}" ]] || exit 1
+        if [[ -f "$singBoxConfig" ]]; then
+            singBoxMergeConfig migrate || exit 1
+        fi
         for service in "${active[@]}"; do
             [[ " ${stopped[*]} " == *" ${service} "* ]] && continue
+            if [[ "$service" == sing-box ]]; then
+                singBoxVerifyTLS "$certificate" "$certDomain" || exit 1
+                continue
+            fi
             if command -v systemctl >/dev/null 2>&1; then
                 if [[ "${service}" == nginx ]]; then
                     nginx -t && systemctl reload nginx || exit 1
@@ -2981,14 +3024,14 @@ handleTuic() {
     # shellcheck disable=SC2010
     if find /bin /usr/bin | grep -q systemctl && ls /etc/systemd/system/ | grep -q tuic.service; then
         if [[ -z $(pgrep -f "tuic/tuic") ]] && [[ "$1" == "start" ]]; then
-            singBoxMergeConfig
+            singBoxMergeConfig || return 1
             systemctl start tuic.service
         elif [[ -n $(pgrep -f "tuic/tuic") ]] && [[ "$1" == "stop" ]]; then
             systemctl stop tuic.service
         fi
     elif [[ -f "/etc/init.d/tuic" ]]; then
         if [[ -z $(pgrep -f "tuic/tuic") ]] && [[ "$1" == "start" ]]; then
-            singBoxMergeConfig
+            singBoxMergeConfig || return 1
             rc-service tuic start
         elif [[ -n $(pgrep -f "tuic/tuic") ]] && [[ "$1" == "stop" ]]; then
             rc-service tuic stop
@@ -3019,14 +3062,22 @@ handleTuic() {
 handleSingBox() {
     if [[ -f "/etc/systemd/system/sing-box.service" ]]; then
         if [[ -z $(pgrep -f "sing-box") ]] && [[ "$1" == "start" ]]; then
-            singBoxMergeConfig
+            if ! singBoxMergeConfig; then
+                echoContent red " ---> 配置合并失败，尝试使用保留的原配置恢复服务"
+                [[ -s /etc/v2ray-agent/sing-box/conf/config.json ]] && systemctl start sing-box.service
+                return 1
+            fi
             systemctl start sing-box.service
         elif [[ -n $(pgrep -f "sing-box") ]] && [[ "$1" == "stop" ]]; then
             systemctl stop sing-box.service
         fi
     elif [[ -f "/etc/init.d/sing-box" ]]; then
         if [[ -z $(pgrep -f "sing-box") ]] && [[ "$1" == "start" ]]; then
-            singBoxMergeConfig
+            if ! singBoxMergeConfig; then
+                echoContent red " ---> 配置合并失败，尝试使用保留的原配置恢复服务"
+                [[ -s /etc/v2ray-agent/sing-box/conf/config.json ]] && rc-service sing-box start
+                return 1
+            fi
             rc-service sing-box start
         elif [[ -n $(pgrep -f "sing-box") ]] && [[ "$1" == "stop" ]]; then
             rc-service sing-box stop
@@ -3039,7 +3090,7 @@ handleSingBox() {
             echoContent green " ---> sing-box启动成功"
         else
             echoContent red "sing-box启动失败"
-            echoContent yellow "请手动执行【 /etc/v2ray-agent/sing-box/sing-box merge config.json -C /etc/v2ray-agent/sing-box/conf/config/ -D /etc/v2ray-agent/sing-box/conf/ 】，查看错误日志"
+            echoContent yellow "请检查配置【 /etc/v2ray-agent/sing-box/sing-box check -c /etc/v2ray-agent/sing-box/conf/config.json 】"
             echo
             echoContent yellow "如上面命令没有错误，请手动执行【 /etc/v2ray-agent/sing-box/sing-box run -c /etc/v2ray-agent/sing-box/conf/config.json 】，查看错误日志"
             exit 0
@@ -4120,8 +4171,36 @@ singBoxHysteria2Install() {
 
 # 合并config
 singBoxMergeConfig() {
-    rm /etc/v2ray-agent/sing-box/conf/config.json >/dev/null 2>&1
-    /etc/v2ray-agent/sing-box/sing-box merge config.json -C /etc/v2ray-agent/sing-box/conf/config/ -D /etc/v2ray-agent/sing-box/conf/ >/dev/null 2>&1
+    (
+        local dir=/etc/v2ray-agent/sing-box/conf bin=/etc/v2ray-agent/sing-box/sing-box
+        local live="$dir/config.json" work source lockFD
+        local managed='(.tls.certificate_path | type == "string" and length > 0) and
+            (.tls.key_path | type == "string" and length > 0) and
+            (.tls | has("certificate") or has("key"))'
+        umask 077
+        exec {lockFD}>"$dir/.merge.lock" || exit 1
+        if command -v flock >/dev/null 2>&1; then flock -w 10 "$lockFD" || exit 1; fi
+        work=$(mktemp -d "$dir/.merge.XXXXXXXX") || exit 1
+        trap 'rm -rf -- "$work"' EXIT
+        if [[ "${1:-}" == migrate ]]; then
+            source=$live
+            case $(jq -r "any(.inbounds[]?; $managed)" "$live") in
+                false) exit 0 ;;
+                true) ;;
+                *) exit 1 ;;
+            esac
+        else
+            source="$work/merged.json"
+            "$bin" merge "$source" -C "$dir/config/" -D "$dir/" || exit 1
+        fi
+        jq -e "(.inbounds[]? | select($managed) | .tls) |= del(.certificate, .key)" \
+            "$source" >"$work/config.json" || exit 1
+        "$bin" check -c "$work/config.json" -D "$dir/" || exit 1
+        if [[ "${1:-}" == migrate ]]; then
+            cat "$live" >"$work/previous" && mv -f "$work/previous" "$live.pre-tls" || exit 1
+        fi
+        mv -f "$work/config.json" "$live" || exit 1
+    )
 }
 
 # 初始化Xray Trojan XTLS 配置文件
