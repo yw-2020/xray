@@ -5201,9 +5201,14 @@ EOF
         removeSingBoxConfig dns
     fi
 }
-# 初始化 sing-box订阅配置
+# 每轮生成前统一清理三种格式的临时订阅
 initSubscribeLocalConfig() {
-    rm -rf /etc/v2ray-agent/subscribe_local/sing-box/*
+    local base=/etc/v2ray-agent/subscribe_local dir
+    [[ -d "$base" && ! -L "$base" ]] || return 1
+    for dir in "$base"/{default,clashMeta,sing-box}; do
+        [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    done
+    (shopt -s dotglob; rm -f -- "$base"/{default,clashMeta,sing-box}/*)
 }
 # 通用
 defaultBase64Code() {
@@ -5634,7 +5639,10 @@ showAccounts() {
     echo
     echoContent skyBlue "\n进度 $1/${totalProgress} : 账号"
 
-    initSubscribeLocalConfig
+    initSubscribeLocalConfig || {
+        echoContent red " ---> 清理临时订阅失败，请检查目录和权限" >&2
+        return 1
+    }
     # VLESS TCP
     if echo ${currentInstallProtocolType} | grep -q ",0,"; then
 
@@ -9599,14 +9607,11 @@ subscribe() {
         fi
         echoContent yellow "\n ---> Salt: ${subscribeSalt}"
 
+        showAccounts >/dev/null || return 1
         echo "${subscribeSalt}" >/etc/v2ray-agent/subscribe_local/subscribeSalt
 
         rm -rf /etc/v2ray-agent/subscribe/default/*
         rm -rf /etc/v2ray-agent/subscribe/clashMeta/*
-        rm -rf /etc/v2ray-agent/subscribe_local/default/*
-        rm -rf /etc/v2ray-agent/subscribe_local/clashMeta/*
-        rm -rf /etc/v2ray-agent/subscribe_local/sing-box/*
-        showAccounts >/dev/null
         if [[ -n $(ls /etc/v2ray-agent/subscribe_local/default/) ]]; then
             if [[ -f "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl" && -n $(cat "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl") ]]; then
                 if [[ -z "${renewSalt}" ]]; then
