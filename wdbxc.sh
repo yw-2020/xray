@@ -1902,28 +1902,33 @@ selectAcmeInstallSSL() {
     #        fi
     #    fi
 
-    acmeInstallSSL
+    acmeInstallSSL || return 1
 
     readAcmeTLS
 }
 
 # 安装SSL证书
 acmeInstallSSL() {
-    local dnsAPIDomain="${tlsDomain}"
+    local dnsAPIDomain="${tlsDomain}" status=0
+    local log=/etc/v2ray-agent/tls/acme.log
     if [[ "${dnsAPIStatus}" == "y" ]]; then
         dnsAPIDomain="*.${dnsTLSDomain}"
     fi
 
     if [[ "${dnsAPIType}" == "cloudflare" ]]; then
         echoContent green " ---> DNS API 生成证书中"
-        sudo CF_Token="${cfAPIToken}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" --dns dns_cf -k ec-256 --server "${sslType}" ${sslIPv6} 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
+        sudo CF_Token="${cfAPIToken}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" --dns dns_cf --server "${sslType}" ${sslIPv6} >>"$log" 2>&1 || status=$?
     elif [[ "${dnsAPIType}" == "aliyun" ]]; then
         echoContent green " --->  DNS API 生成证书中"
-        sudo Ali_Key="${aliKey}" Ali_Secret="${aliSecret}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" --dns dns_ali -k ec-256 --server "${sslType}" ${sslIPv6} 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
+        sudo Ali_Key="${aliKey}" Ali_Secret="${aliSecret}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" --dns dns_ali --server "${sslType}" ${sslIPv6} >>"$log" 2>&1 || status=$?
     else
         echoContent green " ---> 生成证书中"
-        sudo "$HOME/.acme.sh/acme.sh" --issue -d "${tlsDomain}" --standalone -k ec-256 --server "${sslType}" ${sslIPv6} 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
+        sudo "$HOME/.acme.sh/acme.sh" --issue -d "${tlsDomain}" --standalone --server "${sslType}" ${sslIPv6} >>"$log" 2>&1 || status=$?
     fi
+    # acme.sh 返回 2 表示跳过签发，只有本地证书和私钥齐全时才能继续。
+    local certDir="$HOME/.acme.sh/${dnsAPIDomain}_ecc"
+    (( status == 0 || status == 2 )) &&
+        [[ -s "$certDir/${dnsAPIDomain}.cer" && -s "$certDir/${dnsAPIDomain}.key" ]]
 }
 # 自定义端口
 customPortFunction() {
@@ -2031,32 +2036,29 @@ installTLS() {
 
         switchSSLType
         customSSLEmail
-        selectAcmeInstallSSL
-
-        if [[ "${installedDNSAPIStatus}" == "true" ]]; then
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
-        else
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
+        local log=/etc/v2ray-agent/tls/acme.log start=1
+        if [[ -f "$log" ]]; then
+            start=$(( $(wc -c <"$log") + 1 ))
         fi
-
-        if [[ ! -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" || ! -f "/etc/v2ray-agent/tls/${tlsDomain}.key" ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.key") || -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
-            tail -n 10 /etc/v2ray-agent/tls/acme.log
-            if [[ ${installTLSCount} == "1" ]]; then
-                echoContent red " ---> TLS安装失败，请检查acme日志"
-                exit 0
-            fi
-
-            installTLSCount=1
-            echo
-
-            if tail -n 10 /etc/v2ray-agent/tls/acme.log | grep -q "Could not validate email address as valid"; then
+        if ! selectAcmeInstallSSL; then
+            tail -c "+$start" "$log" | tail -n 10
+            if [[ ${installTLSCount} != 1 ]] && tail -c "+$start" "$log" | grep -q "Could not validate email address as valid"; then
+                installTLSCount=1
                 echoContent red " ---> 邮箱无法通过SSL厂商验证，请重新输入"
-                echo
                 customSSLEmail "validate email"
                 installTLS "$1"
-            else
-                installTLS "$1"
+                return $?
             fi
+            echoContent red " ---> 证书申请失败或缺少证书文件，已停止安装，请检查 $log"
+            exit 1
+        fi
+
+        local certName="${tlsDomain}"
+        [[ "${installedDNSAPIStatus}" == "true" ]] && certName="*.${dnsTLSDomain}"
+        if ! sudo "$HOME/.acme.sh/acme.sh" --installcert -d "$certName" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null ||
+            [[ ! -s "/etc/v2ray-agent/tls/${tlsDomain}.crt" || ! -s "/etc/v2ray-agent/tls/${tlsDomain}.key" ]]; then
+            echoContent red " ---> TLS证书安装失败，请检查 $log"
+            exit 1
         fi
 
         echoContent green " ---> TLS生成成功"
