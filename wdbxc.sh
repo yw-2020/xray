@@ -129,17 +129,17 @@ checkSystem() {
         checkCentosSELinux
     elif { [[ -f "/etc/issue" ]] && grep -qi "debian" /etc/issue; } || { [[ -f "/proc/version" ]] && grep -qi "debian" /proc/version;} || { [[ -f "/etc/os-release" ]] && grep -qi "ID=debian" /etc/issue; }; then
         release="debian"
-        installType='apt -y install'
+        installType='apt -o DPkg::Lock::Timeout=120 -y install'
         upgrade="apt update"
         updateReleaseInfoChange='apt-get --allow-releaseinfo-change update'
-        removeType='apt -y autoremove'
+        removeType='apt -o DPkg::Lock::Timeout=120 -y autoremove'
 
     elif { [[ -f "/etc/issue" ]] && grep -qi "ubuntu" /etc/issue; } || { [[ -f "/proc/version" ]] && grep -qi "ubuntu" /proc/version; }; then
         release="ubuntu"
-        installType='apt -y install'
+        installType='apt -o DPkg::Lock::Timeout=120 -y install'
         upgrade="apt update"
         updateReleaseInfoChange='apt-get --allow-releaseinfo-change update'
-        removeType='apt -y autoremove'
+        removeType='apt -o DPkg::Lock::Timeout=120 -y autoremove'
         if grep </etc/issue -q -i "16."; then
             release=
         fi
@@ -1096,23 +1096,52 @@ mkdirTools() {
     mkdir -p /usr/share/nginx/html/
 }
 
+wdbxcWaitForApt() {
+    local elapsed=0 locks
+    while :; do
+        if command -v lslocks >/dev/null 2>&1; then
+            locks=$(lslocks --noheadings --notruncate --output PATH) || return 1
+            grep -Eq '^[[:space:]]*/var/(lib/dpkg/lock(-frontend)?|lib/apt/lists/lock|cache/apt/archives/lock)[[:space:]]*$' <<<"$locks" || return 0
+        elif command -v fuser >/dev/null 2>&1; then
+            fuser -s /var/lib/dpkg/lock{,-frontend} /var/lib/apt/lists/lock /var/cache/apt/archives/lock || return 0
+        else
+            # 精简系统依赖包管理器自身的锁检查。
+            return 0
+        fi
+        if (( elapsed >= 120 )); then
+            echoContent red " ---> 等待 apt/dpkg 超时，请在系统更新完成后重试" >&2
+            return 1
+        fi
+        if (( elapsed == 0 )); then
+            echoContent yellow " ---> apt/dpkg 正在运行，等待释放锁（最多 120 秒）"
+        fi
+        sleep 2 || return 1
+        elapsed=$((elapsed + 2))
+    done
+}
+
 # 安装工具包
 installTools() {
     echoContent skyBlue "\n进度  $1/${totalProgress} : 安装工具"
-    # 修复ubuntu个别系统问题
+    if [[ "${release}" == ubuntu || "${release}" == debian ]]; then
+        wdbxcWaitForApt || exit 1
+    fi
     if [[ "${release}" == "ubuntu" ]]; then
-        dpkg --configure -a
+        dpkg --configure -a || {
+            echoContent red " ---> dpkg 配置未完成，请先处理上方错误，再重新安装" >&2
+            exit 1
+        }
     fi
 
-    if [[ -n $(pgrep -f "apt") ]]; then
-        pgrep -f apt | xargs kill -9
-    fi
+    echoContent green " ---> 检查、安装更新，请等待软件包管理器完成"
 
-    echoContent green " ---> 检查、安装更新【新机器会很慢，如长时间无反应，请手动停止后重新执行】"
-
-    ${upgrade} >/etc/v2ray-agent/install.log 2>&1
-    if grep <"/etc/v2ray-agent/install.log" -q "changed"; then
-        ${updateReleaseInfoChange} >/dev/null 2>&1
+    if ! ${upgrade} >/etc/v2ray-agent/install.log 2>&1; then
+        if [[ -n "${updateReleaseInfoChange}" ]] && grep -q "changed" /etc/v2ray-agent/install.log; then
+            ${updateReleaseInfoChange} || exit 1
+        elif [[ "${release}" == ubuntu || "${release}" == debian ]]; then
+            tail -n 30 /etc/v2ray-agent/install.log >&2
+            exit 1
+        fi
     fi
 
     if [[ "${release}" == "centos" ]]; then
@@ -1210,19 +1239,19 @@ installTools() {
     if echo "${selectCustomInstallType}" | grep -qwE ",7,|,8,|,7,8,"; then
         echoContent green " ---> 检测到无需依赖Nginx的服务，跳过安装"
     else
-        if ! find /usr/bin /usr/sbin | grep -q -w nginx; then
+        if ! command -v nginx >/dev/null 2>&1; then
             echoContent green " ---> 安装nginx"
-            installNginxTools
+            installNginxTools || exit 1
         else
-            nginxVersion=$(nginx -v 2>&1)
+            nginxVersion=$(nginx -v 2>&1) || { echoContent red "$nginxVersion" >&2; exit 1; }
             nginxVersion=$(echo "${nginxVersion}" | awk -F "[n][g][i][n][x][/]" '{print $2}' | awk -F "[.]" '{print $2}')
             if [[ ${nginxVersion} -lt 14 ]]; then
                 read -r -p "读取到当前的Nginx版本不支持gRPC，会导致安装失败，是否卸载Nginx后重新安装 ？[y/n]:" unInstallNginxStatus
                 if [[ "${unInstallNginxStatus}" == "y" ]]; then
-                    ${removeType} nginx >/dev/null 2>&1
+                    ${removeType} nginx || exit 1
                     echoContent yellow " ---> nginx卸载完成"
                     echoContent green " ---> 安装nginx"
-                    installNginxTools >/dev/null 2>&1
+                    installNginxTools || exit 1
                 else
                     exit 0
                 fi
@@ -1283,12 +1312,27 @@ bootStartup() {
         systemctl enable "${serviceName}"
     fi
 }
+wdbxcCheckNginx() {
+    if ! command -v nginx >/dev/null 2>&1; then
+        echoContent red " ---> 找不到 nginx 命令，已停止安装" >&2
+        return 1
+    fi
+    if [[ -z "${nginxConfigPath}" || ! -d "${nginxConfigPath}" ]]; then
+        echoContent red " ---> Nginx 配置目录不存在：${nginxConfigPath}" >&2
+        return 1
+    fi
+    nginx -t
+}
+
 # 安装Nginx
 installNginxTools() {
-    local path
+    local path codename keyFile newInstall=false
+    if [[ "${release}" == debian || "${release}" == ubuntu ]]; then
+        wdbxcWaitForApt || return 1
+    fi
     wdbxcRecordInstallOwnership nginx-checked || return 1
     if ! command -v nginx >/dev/null 2>&1; then
-        wdbxcRecordInstallOwnership nginx-installed || return 1
+        newInstall=true
     fi
     if [[ "${release}" == debian || "${release}" == ubuntu ]]; then
         for path in /etc/apt/sources.list.d/nginx.list /etc/apt/preferences.d/99nginx /etc/apt/trusted.gpg.d/nginx_signing.asc; do
@@ -1300,27 +1344,24 @@ installNginxTools() {
         wdbxcRecordInstallOwnership nginx-nginx.repo || return 1
     fi
 
-    if [[ "${release}" == "debian" ]]; then
-        sudo apt install gnupg2 ca-certificates lsb-release -y >/dev/null 2>&1
-        echo "deb http://nginx.org/packages/mainline/debian $(lsb_release -cs) nginx" | sudo tee /etc/apt/sources.list.d/nginx.list >/dev/null 2>&1
-        echo -e "Package: *\nPin: origin nginx.org\nPin: release o=nginx\nPin-Priority: 900\n" | sudo tee /etc/apt/preferences.d/99nginx >/dev/null 2>&1
-        curl -o /tmp/nginx_signing.key https://nginx.org/keys/nginx_signing.key >/dev/null 2>&1
-        # gpg --dry-run --quiet --import --import-options import-show /tmp/nginx_signing.key
-        sudo mv /tmp/nginx_signing.key /etc/apt/trusted.gpg.d/nginx_signing.asc
-        sudo apt update >/dev/null 2>&1
-
-    elif [[ "${release}" == "ubuntu" ]]; then
-        sudo apt install gnupg2 ca-certificates lsb-release -y >/dev/null 2>&1
-        echo "deb http://nginx.org/packages/mainline/ubuntu $(lsb_release -cs) nginx" | sudo tee /etc/apt/sources.list.d/nginx.list >/dev/null 2>&1
-        echo -e "Package: *\nPin: origin nginx.org\nPin: release o=nginx\nPin-Priority: 900\n" | sudo tee /etc/apt/preferences.d/99nginx >/dev/null 2>&1
-        curl -o /tmp/nginx_signing.key https://nginx.org/keys/nginx_signing.key >/dev/null 2>&1
-        # gpg --dry-run --quiet --import --import-options import-show /tmp/nginx_signing.key
-        sudo mv /tmp/nginx_signing.key /etc/apt/trusted.gpg.d/nginx_signing.asc
-        sudo apt update >/dev/null 2>&1
+    if [[ "${release}" == debian || "${release}" == ubuntu ]]; then
+        ${installType} gnupg2 ca-certificates lsb-release || return 1
+        codename=$(lsb_release -cs) || return 1
+        keyFile=$(mktemp /etc/apt/trusted.gpg.d/.nginx.XXXXXX) || return 1
+        if ! curl -fsSL https://nginx.org/keys/nginx_signing.key -o "$keyFile" ||
+            [[ ! -s "$keyFile" ]] || ! chmod 644 "$keyFile" ||
+            ! mv -f "$keyFile" /etc/apt/trusted.gpg.d/nginx_signing.asc; then
+            rm -f -- "$keyFile"
+            echoContent red " ---> Nginx 软件源签名密钥安装失败" >&2
+            return 1
+        fi
+        echo "deb http://nginx.org/packages/mainline/${release} ${codename} nginx" >/etc/apt/sources.list.d/nginx.list || return 1
+        printf 'Package: *\nPin: origin nginx.org\nPin: release o=nginx\nPin-Priority: 900\n' >/etc/apt/preferences.d/99nginx || return 1
+        ${upgrade} || return 1
 
     elif [[ "${release}" == "centos" ]]; then
-        ${installType} yum-utils >/dev/null 2>&1
-        cat <<EOF >/etc/yum.repos.d/nginx.repo
+        ${installType} yum-utils || return 1
+        cat <<EOF >/etc/yum.repos.d/nginx.repo || return 1
 [nginx-stable]
 name=nginx stable repo
 baseurl=http://nginx.org/packages/centos/\$releasever/\$basearch/
@@ -1337,11 +1378,18 @@ enabled=0
 gpgkey=https://nginx.org/keys/nginx_signing.key
 module_hotfixes=true
 EOF
-        sudo yum-config-manager --enable nginx-mainline >/dev/null 2>&1
+        sudo yum-config-manager --enable nginx-mainline || return 1
     elif [[ "${release}" == "alpine" ]]; then
-        rm "${nginxConfigPath}default.conf"
+        rm -f "${nginxConfigPath}default.conf" || return 1
     fi
-    ${installType} nginx >/dev/null 2>&1
+    ${installType} nginx || {
+        echoContent red " ---> Nginx 安装失败，请检查上方软件包管理器的错误" >&2
+        return 1
+    }
+    if [[ $newInstall == true ]]; then
+        wdbxcRecordInstallOwnership nginx-installed || return 1
+    fi
+    wdbxcCheckNginx || return 1
     bootStartup nginx
 }
 
@@ -1424,6 +1472,9 @@ checkDNSIP() {
 }
 # 检查端口实际开放状态
 checkPortOpen() {
+    if [[ -z "${btDomain}" ]]; then
+        wdbxcCheckNginx || exit 1
+    fi
     handleSingBox stop >/dev/null 2>&1
     handleXray stop >/dev/null 2>&1
 
@@ -1434,15 +1485,14 @@ checkPortOpen() {
 
     if [[ -z "${btDomain}" ]]; then
 
-        handleNginx stop
+        handleNginx stop || exit 1
         # 初始化nginx配置
-        touch ${nginxConfigPath}checkPortOpen.conf
         local listenIPv6PortConfig=
 
         if [[ -n $(curl -s -6 -m 4 http://www.cloudflare.com/cdn-cgi/trace | grep "ip" | cut -d "=" -f 2) ]]; then
             listenIPv6PortConfig="listen [::]:${port};"
         fi
-        cat <<EOF >${nginxConfigPath}checkPortOpen.conf
+        cat <<EOF >"${nginxConfigPath}checkPortOpen.conf" || exit 1
 # Managed by wdbxc
 server {
     listen ${port};
@@ -1461,12 +1511,15 @@ server {
     }
 }
 EOF
-        handleNginx start
+        if ! nginx -t || ! handleNginx start; then
+            rm -f -- "${nginxConfigPath}checkPortOpen.conf"
+            exit 1
+        fi
         # 检查域名+端口的开放
         checkPortOpenResult=$(curl -s -m 10 "http://${domain}:${port}/checkPort")
         localIP=$(curl -s -m 10 "http://${domain}:${port}/ip")
         rm "${nginxConfigPath}checkPortOpen.conf"
-        handleNginx stop
+        handleNginx stop || exit 1
         if [[ "${checkPortOpenResult}" == "fjkvymb6len" ]]; then
             echoContent green " ---> 检测到${port}端口已开放"
         else
@@ -2192,47 +2245,49 @@ updateSELinuxHTTPPortT() {
             $(find /usr/bin /usr/sbin | grep -w semanage) port -a -t http_port_t -p tcp 31302
             echoContent green " ---> http_port_t 31302 端口开放成功"
         fi
-        handleNginx start
-
+        handleNginx start selinux-retry
     else
-        exit 0
+        return 1
     fi
 }
 
 # 操作Nginx
 handleNginx() {
 
-    if ! echo "${selectCustomInstallType}" | grep -qwE ",7,|,8,|,7,8," && [[ -z $(pgrep -f "nginx") ]] && [[ "$1" == "start" ]]; then
+    if ! echo "${selectCustomInstallType}" | grep -qwE ",7,|,8,|,7,8," && [[ "$1" == "start" ]] && ! pgrep -x nginx >/dev/null; then
+        local startStatus=0
         if [[ "${release}" == "alpine" ]]; then
-            rc-service nginx start 2>/etc/v2ray-agent/nginx_error.log
+            rc-service nginx start 2>/etc/v2ray-agent/nginx_error.log || startStatus=$?
         else
-            systemctl start nginx 2>/etc/v2ray-agent/nginx_error.log
+            systemctl start nginx 2>/etc/v2ray-agent/nginx_error.log || startStatus=$?
         fi
 
         sleep 0.5
 
-        if [[ -z $(pgrep -f "nginx") ]]; then
-            echoContent red " ---> Nginx启动失败"
-            echoContent red " ---> 请将下方日志反馈给开发者"
-            nginx
-            if grep -q "journalctl -xe" </etc/v2ray-agent/nginx_error.log; then
+        if (( startStatus != 0 )) || ! pgrep -x nginx >/dev/null; then
+            echoContent red " ---> Nginx 启动失败" >&2
+            cat /etc/v2ray-agent/nginx_error.log >&2
+            if [[ "${release}" == centos && "${2:-}" != selinux-retry ]] && grep -q "journalctl -xe" </etc/v2ray-agent/nginx_error.log; then
                 updateSELinuxHTTPPortT
+                return $?
             fi
+            return 1
         else
             echoContent green " ---> Nginx启动成功"
         fi
 
-    elif [[ -n $(pgrep -f "nginx") ]] && [[ "$1" == "stop" ]]; then
+    elif [[ "$1" == "stop" ]] && pgrep -x nginx >/dev/null; then
 
         if [[ "${release}" == "alpine" ]]; then
-            rc-service nginx stop
+            rc-service nginx stop || return 1
         else
-            systemctl stop nginx
+            systemctl stop nginx || return 1
         fi
         sleep 0.5
 
-        if [[ -z ${btDomain} && -n $(pgrep -f "nginx") ]]; then
-            pgrep -f "nginx" | xargs kill -9
+        if pgrep -x nginx >/dev/null; then
+            echoContent red " ---> Nginx 仍在运行，请检查服务状态" >&2
+            return 1
         fi
         echoContent green " ---> Nginx关闭成功"
     fi
@@ -9033,13 +9088,11 @@ installSubscribe() {
     local listenIPv6=
     if [[ -z "${subscribePort}" ]]; then
 
-        nginxVersion=$(nginx -v 2>&1)
-
-        if echo "${nginxVersion}" | grep -q "not found" || [[ -z "${nginxVersion}" ]]; then
+        if ! command -v nginx >/dev/null 2>&1; then
             echoContent yellow "未检测到nginx，无法使用订阅服务\n"
             read -r -p "是否安装[y/n]？" installNginxStatus
             if [[ "${installNginxStatus}" == "y" ]]; then
-                installNginxTools
+                installNginxTools || exit 1
             else
                 echoContent red " ---> 放弃安装nginx\n"
                 exit 0
